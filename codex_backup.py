@@ -1,12 +1,14 @@
 """Discover Windows Codex locations and export a portable conversation backup."""
 
-import json
+from collections import deque
+import ctypes
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 import restore_codex
 
@@ -15,6 +17,66 @@ MANIFEST = "codex-migration.json"
 
 def data_home():
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def backup_contents(source):
+    databases = [path for path in source.glob("state_*.sqlite")
+                 if re.fullmatch(r"state_\d+\.sqlite", path.name) and path.is_file()]
+    directories = [source / name for name in restore_codex.DIRECTORIES if (source / name).is_dir()]
+    if databases or any(path.name in restore_codex.DIRECTORIES[:2] for path in directories):
+        return databases, directories
+    return None
+
+
+def automatic_backup_source():
+    candidates = (data_home(), Path.home() / ".codex")
+    for candidate in dict.fromkeys(candidates):
+        if candidate.is_absolute() and backup_contents(candidate):
+            return candidate
+    return None
+
+
+def fixed_drives():
+    kernel = ctypes.windll.kernel32
+    mask = kernel.GetLogicalDrives()
+    for index in range(26):
+        if mask & (1 << index):
+            drive = f"{chr(65 + index)}:\\"
+            if kernel.GetDriveTypeW(drive) == 3:
+                yield Path(drive)
+
+
+def search_backup_sources(roots=None, max_depth=5, time_limit=8):
+    """Search common folder layouts on local drives without following junctions."""
+    pending = deque((path, 0) for path in (fixed_drives() if roots is None else roots))
+    skipped = {"windows", "program files", "program files (x86)", "programdata", "appdata",
+               "node_modules", ".git", "$recycle.bin", "system volume information",
+               "sessions", "archived_sessions", "attachments", "generated_images"}
+    matches = []
+    deadline = time.monotonic() + time_limit
+    while pending and time.monotonic() < deadline:
+        folder, depth = pending.popleft()
+        try:
+            if folder.name.casefold() not in skipped and (
+                folder.name.casefold() == ".codex" or "codex" in folder.name.casefold()
+            ) and backup_contents(folder):
+                matches.append(folder)
+                continue
+            if depth >= max_depth or folder.name.casefold() in skipped:
+                continue
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if time.monotonic() >= deadline:
+                        break
+                    try:
+                        if (entry.name.casefold() not in skipped and entry.is_dir(follow_symlinks=False)
+                                and not getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 1024):
+                            pending.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return matches
 
 
 def installations():
@@ -65,10 +127,11 @@ def backup(source, destination, profile, ensure_closed, report):
     if not source.is_dir():
         raise ValueError(f"找不到 Codex 数据目录：{source}")
     ensure_closed()
-    databases = [path for path in source.glob("state_*.sqlite") if re.fullmatch(r"state_\d+\.sqlite", path.name)]
-    directories = [source / name for name in restore_codex.DIRECTORIES if (source / name).is_dir()]
-    if not databases and not any(path.name in restore_codex.DIRECTORIES[:2] for path in directories):
+    contents = backup_contents(source)
+    if contents is None:
         raise ValueError("目录中没有找到 Codex 聊天数据库或会话文件夹。")
+    databases, directories = contents
+
 
     with tempfile.TemporaryDirectory(prefix="codex-backup-", dir=destination.parent) as temp:
         package = Path(temp) / "package"

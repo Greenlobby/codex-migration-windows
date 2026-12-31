@@ -201,18 +201,51 @@ class RestoreWindow:
         update()
 
     def open_backup(self):
-        if not messagebox.askokcancel(
-            "在旧电脑备份", "请完全退出 Codex，然后选择要备份的数据目录和备份的保存位置。",
-            parent=self.root,
-        ):
+        try:
+            source = codex_backup.automatic_backup_source()
+        except OSError:
+            source = None
+        if source is not None:
+            self.choose_backup_source([source])
             return
-        current = codex_backup.data_home()
-        source = filedialog.askdirectory(
-            parent=self.root, title="选择旧电脑的 Codex 数据目录",
-            initialdir=current if current.is_dir() else Path.home(),
-        )
-        if not source:
-            return
+
+        def search():
+            try:
+                matches = codex_backup.search_backup_sources()
+            except OSError:
+                matches = []
+            self.events.put(("sources", matches))
+
+        self.begin_work("正在搜索本地磁盘…", search)
+
+    def choose_backup_source(self, matches):
+        source = None
+        if matches:
+            suggested = matches[0]
+            text = f"找到 Codex 数据目录：\n{suggested}\n\n请完全退出 Codex。"
+            if len(matches) > 1:
+                text += f"\n共找到 {len(matches)} 个目录，可选择其他位置。"
+            answer = messagebox.askyesnocancel(
+                "在旧电脑备份", text + "\n\n使用这个目录？选择「否」可浏览其他目录。",
+                parent=self.root,
+            )
+            if answer is None:
+                return
+            if answer:
+                source = suggested
+        else:
+            messagebox.showinfo(
+                "在旧电脑备份", "常用位置和本地磁盘搜索未找到 Codex 数据。请浏览选择数据目录。",
+                parent=self.root,
+            )
+        if source is None:
+            source = filedialog.askdirectory(
+                parent=self.root, title="选择旧电脑的 Codex 数据目录",
+                initialdir=matches[0].parent if matches else Path.home(),
+            )
+            if not source:
+                return
+
         destination = filedialog.asksaveasfilename(
             parent=self.root, title="指定新建的备份文件夹名称", initialfile="CodexBackup",
         )
@@ -314,6 +347,13 @@ class RestoreWindow:
     def poll(self):
         while not self.events.empty():
             kind, line = self.events.get_nowait()
+            if kind == "sources":
+                self.busy = False
+                self.status.set("等待操作")
+                for control in self.controls:
+                    control.state(["!disabled"])
+                self.choose_backup_source(line)
+                return
             self.log.configure(state="normal")
             self.log.insert("end", line + "\n")
             self.log.see("end")
